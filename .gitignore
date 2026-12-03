@@ -1,0 +1,27 @@
+# Terraform working directories and plugin caches
+.terraform/
+.terraform.d/
+
+# State and plans: state lives in S3, never in git (it can contain secrets)
+*.tfstate
+*.tfstate.*
+*.tfplan
+tfplan
+crash.log
+crash.*.log
+
+# Local settings: copy the .example files and fill them in
+*.tfvars
+*.tfvars.json
+backend.hcl
+
+# Local overrides
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+.terraformrc
+terraform.rc
+
+# Root configurations commit their provider lock file; reusable modules don't
+modules/**/.terraform.lock.hcl

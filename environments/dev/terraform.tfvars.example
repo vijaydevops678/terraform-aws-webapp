@@ -1,0 +1,15 @@
+# Copy to terraform.tfvars and adjust. terraform.tfvars is git-ignored.
+
+region = "ap-south-1"
+
+# Only you can reach the app: find your IP with  curl -s https://checkip.amazonaws.com
+allowed_cidrs = ["203.0.113.10/32"]
+
+# 1 server is enough to try it out; 2 shows load balancing across Availability Zones
+desired_capacity = 1
+
+# Optional: private subnets for the app servers (adds a NAT gateway, about 33 USD a month)
+enable_nat_gateway = false
+
+# Optional: HTTPS with a certificate from AWS Certificate Manager
+# certificate_arn = "arn:aws:acm:ap-south-1:123456789012:certificate/..."

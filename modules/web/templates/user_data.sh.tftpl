@@ -1,0 +1,130 @@
+#!/bin/bash
+# Boot script for the app servers (Amazon Linux 2023), rendered by Terraform.
+# Installs Docker and two systemd units:
+#   tasks-api.service              runs the Tasks API container, restarts it on failure
+#   tasks-api-secret-refresh.timer picks up a rotated database password within 5 minutes
+set -euo pipefail
+
+dnf install -y docker
+systemctl enable --now docker
+
+# ---------- fetch the database password from Secrets Manager ----------
+# Writes it to memory-backed /run (never to disk). Exit code 10 means it changed.
+cat > /usr/local/bin/tasks-api-fetch-secret <<'SCRIPT'
+#!/bin/bash
+set -euo pipefail
+install -d -m 700 /run/tasks
+new=$(aws secretsmanager get-secret-value --region "${region}" --secret-id "${db_secret_arn}" \
+  --query SecretString --output text \
+  | python3 -c 'import json, sys; print(json.load(sys.stdin)["password"], end="")')
+if [ -f /run/tasks/db_password ] && [ "$new" = "$(cat /run/tasks/db_password)" ]; then
+  exit 0
+fi
+printf '%s' "$new" > /run/tasks/db_password.tmp
+chmod 444 /run/tasks/db_password.tmp
+mv -f /run/tasks/db_password.tmp /run/tasks/db_password
+exit 10
+SCRIPT
+
+# ---------- start script, run by tasks-api.service ----------
+cat > /usr/local/bin/tasks-api-start <<'SCRIPT'
+#!/bin/bash
+set -euo pipefail
+
+# 1. Current database password
+/usr/local/bin/tasks-api-fetch-secret || [ $? -eq 10 ]
+
+# 2. Create the schema if it doesn't exist. Safe to run on every server at the same time:
+#    an advisory lock lets one server at a time in, and the seed row is only added once.
+cat > /run/tasks/init.sql <<'SQL'
+SELECT pg_advisory_lock(4242);
+CREATE TABLE IF NOT EXISTS tasks (
+    id          BIGSERIAL    PRIMARY KEY,
+    title       VARCHAR(200) NOT NULL CHECK (length(trim(title)) > 0),
+    done        BOOLEAN      NOT NULL DEFAULT FALSE,
+    created_at  TIMESTAMPTZ  NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_tasks_done ON tasks (done);
+INSERT INTO tasks (title)
+    SELECT 'Deployed on AWS with Terraform' WHERE NOT EXISTS (SELECT 1 FROM tasks);
+SELECT pg_advisory_unlock(4242);
+SQL
+# -e PGPASSWORD without a value passes it from the environment, so it never shows up in ps
+PGPASSWORD="$(cat /run/tasks/db_password)" docker run --rm -e PGPASSWORD \
+  -v /run/tasks/init.sql:/init.sql:ro \
+  postgres:17-alpine \
+  psql "host=${db_host} dbname=${db_name} user=${db_user} sslmode=require" -v ON_ERROR_STOP=1 -q -f /init.sql
+
+# 3. Run the app with the same hardening as in docker-app-stack
+docker rm -f tasks-api >/dev/null 2>&1 || true
+docker pull "${app_image}"
+exec docker run --rm --name tasks-api \
+  -p 8000:8000 \
+  --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges \
+  -v /run/tasks/db_password:/run/secrets/db_password:ro \
+  -e DB_HOST="${db_host}" -e DB_NAME="${db_name}" -e DB_USER="${db_user}" \
+  -e DB_PASSWORD_FILE=/run/secrets/db_password \
+  --log-driver awslogs \
+  --log-opt awslogs-region="${region}" \
+  --log-opt awslogs-group="${log_group}" \
+  "${app_image}"
+SCRIPT
+
+# ---------- restart the app when RDS has rotated the password (every 7 days) ----------
+cat > /usr/local/bin/tasks-api-refresh-secret <<'SCRIPT'
+#!/bin/bash
+set -uo pipefail
+/usr/local/bin/tasks-api-fetch-secret
+rc=$?
+if [ "$rc" -eq 10 ]; then
+  echo "Database password was rotated, restarting tasks-api"
+  systemctl restart tasks-api
+elif [ "$rc" -ne 0 ]; then
+  exit "$rc"
+fi
+SCRIPT
+
+chmod 755 /usr/local/bin/tasks-api-fetch-secret /usr/local/bin/tasks-api-start /usr/local/bin/tasks-api-refresh-secret
+
+# ---------- systemd units ----------
+cat > /etc/systemd/system/tasks-api.service <<'UNIT'
+[Unit]
+Description=Tasks API container
+Wants=network-online.target
+After=network-online.target docker.service
+Requires=docker.service
+
+[Service]
+ExecStart=/usr/local/bin/tasks-api-start
+ExecStop=/usr/bin/docker stop tasks-api
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
+cat > /etc/systemd/system/tasks-api-secret-refresh.service <<'UNIT'
+[Unit]
+Description=Restart tasks-api if the database password was rotated
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/tasks-api-refresh-secret
+UNIT
+
+cat > /etc/systemd/system/tasks-api-secret-refresh.timer <<'UNIT'
+[Unit]
+Description=Check for a rotated database password every 5 minutes
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=5min
+RandomizedDelaySec=60
+
+[Install]
+WantedBy=timers.target
+UNIT
+
+systemctl daemon-reload
+systemctl enable --now tasks-api tasks-api-secret-refresh.timer
